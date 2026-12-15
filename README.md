@@ -65,6 +65,8 @@ topup  +1000 -> 1000
 usage   -175 -> 825
 ```
 
+<p align="center"><a href="https://images.luminyra.dev/luminyra/github/book/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/book/demo.webp" alt="A 1,000-cent top-up leaves 750 cents available during a 250-cent hold. Capturing 175 releases 75 and leaves 825. A 900-cent spend is refused." width="760"></a></p>
+
 ## Accounts
 
 `Open` opens an account with an ID, a currency, the side its balance grows on and optional `NoOverdraft` and metadata. Opening it again with the same settings returns it, so open accounts where you first need them; other settings fail with `ErrConflict`.
