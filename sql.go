@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -33,12 +32,12 @@ func New(db *cask.DB, cfg Config) (*Ledger, error) {
 		return nil, fail(ErrInvalid, "nil cask DB")
 	}
 	s := &sqlStore{db: db}
-	switch name := db.Dialect().Name(); name {
-	case "postgresql":
+	switch d := db.Dialect(); {
+	case d.Is(cask.Postgres):
 		s.postgres = true
-	case "sqlite":
+	case d.Is(cask.SQLite):
 	default:
-		return nil, fail(ErrInvalid, "unsupported dialect %q", name)
+		return nil, fail(ErrInvalid, "unsupported dialect %q", d.Name())
 	}
 	prefix := cmp.Or(cfg.Prefix, "book")
 	if !prefixPattern.MatchString(prefix) {
@@ -163,36 +162,6 @@ func (s *sqlStore) update(ctx context.Context, fn func(w writer) error) error {
 	})
 }
 
-// rebind turns ? placeholders into $n on PostgreSQL. The statements hold no
-// other question marks.
-func (s *sqlStore) rebind(query string) string {
-	if !s.postgres {
-		return query
-	}
-	var b strings.Builder
-	n := 0
-	for _, c := range query {
-		if c == '?' {
-			n++
-			b.WriteByte('$')
-			b.WriteString(strconv.Itoa(n))
-			continue
-		}
-		b.WriteRune(c)
-	}
-	return b.String()
-}
-
-func (s *sqlStore) timeArg(t time.Time) any {
-	if t.IsZero() {
-		return nil
-	}
-	if s.postgres {
-		return t
-	}
-	return t.UnixMicro()
-}
-
 func (s *sqlStore) flagArg(b bool) any {
 	if s.postgres {
 		return b
@@ -212,7 +181,7 @@ func (s *sqlStore) metadataArg(m map[string]string) (any, error) {
 }
 
 func (s *sqlStore) account(ctx context.Context, id string) (Account, error) {
-	a, err := scanAccount(s.db.Conn(ctx).QueryRowContext(ctx, s.rebind(`SELECT `+accountColumns+` FROM `+s.accounts+` WHERE id = ?`), id))
+	a, err := scanAccount(s.db.Conn(ctx).QueryRowContext(ctx, s.db.Dialect().Rebind(`SELECT `+accountColumns+` FROM `+s.accounts+` WHERE id = ?`), id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, fail(ErrNotFound, "account %s", id)
 	}
@@ -220,7 +189,7 @@ func (s *sqlStore) account(ctx context.Context, id string) (Account, error) {
 }
 
 func (s *sqlStore) transfer(ctx context.Context, id string) (Transfer, error) {
-	t, err := scanTransfer(s.db.Conn(ctx).QueryRowContext(ctx, s.rebind(`SELECT `+transferColumns+` FROM `+s.transfers+` WHERE id = ?`), id))
+	t, err := scanTransfer(s.db.Conn(ctx).QueryRowContext(ctx, s.db.Dialect().Rebind(`SELECT `+transferColumns+` FROM `+s.transfers+` WHERE id = ?`), id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Transfer{}, fail(ErrNotFound, "transfer %s", id)
 	}
@@ -241,7 +210,7 @@ func (s *sqlStore) entries(ctx context.Context, account string, after int64, lim
 	if newest {
 		order += " DESC"
 	}
-	rows, err := s.db.Conn(ctx).QueryContext(ctx, s.rebind(query+order+" LIMIT ?"), append(args, limit)...)
+	rows, err := s.db.Conn(ctx).QueryContext(ctx, s.db.Dialect().Rebind(query+order+" LIMIT ?"), append(args, limit)...)
 	if err != nil {
 		return nil, errs.Wrap(err, "book: read entries of "+account)
 	}
@@ -249,7 +218,7 @@ func (s *sqlStore) entries(ctx context.Context, account string, after int64, lim
 	out := []Entry{}
 	for rows.Next() {
 		var e Entry
-		if err := rows.Scan(&e.Seq, &e.Account, &e.Transfer, &e.Side, &e.Amount, &e.Balance, &e.Code, dbTime{&e.CreatedAt}); err != nil {
+		if err := rows.Scan(&e.Seq, &e.Account, &e.Transfer, &e.Side, &e.Amount, &e.Balance, &e.Code, cask.ScanTime(&e.CreatedAt)); err != nil {
 			return nil, errs.Wrap(err, "book: read entries of "+account)
 		}
 		out = append(out, e)
@@ -258,8 +227,8 @@ func (s *sqlStore) entries(ctx context.Context, account string, after int64, lim
 }
 
 func (s *sqlStore) expired(ctx context.Context, now time.Time, limit int) ([]string, error) {
-	rows, err := s.db.Conn(ctx).QueryContext(ctx, s.rebind(`SELECT id FROM `+s.transfers+
-		` WHERE state = 'pending' AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at, seq LIMIT ?`), s.timeArg(now), limit)
+	rows, err := s.db.Conn(ctx).QueryContext(ctx, s.db.Dialect().Rebind(`SELECT id FROM `+s.transfers+
+		` WHERE state = 'pending' AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at, seq LIMIT ?`), s.db.Dialect().TimeArg(now), limit)
 	if err != nil {
 		return nil, errs.Wrap(err, "book: read expired holds")
 	}
@@ -299,7 +268,7 @@ func (w *sqlWriter) lockAccounts(ids []string) (map[string]Account, error) {
 	for i, id := range ids {
 		args[i] = id
 	}
-	rows, err := w.tx.QueryContext(w.ctx, w.s.rebind(query), args...)
+	rows, err := w.tx.QueryContext(w.ctx, w.s.db.Dialect().Rebind(query), args...)
 	if err != nil {
 		return nil, errs.Wrap(err, "book: lock accounts")
 	}
@@ -320,13 +289,13 @@ func (w *sqlWriter) createAccount(a Account) (Account, error) {
 	if err != nil {
 		return Account{}, err
 	}
-	_, err = w.tx.ExecContext(w.ctx, w.s.rebind(`INSERT INTO `+w.s.accounts+
+	_, err = w.tx.ExecContext(w.ctx, w.s.db.Dialect().Rebind(`INSERT INTO `+w.s.accounts+
 		` (id, currency, normal, no_overdraft, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`),
-		a.ID, a.Currency, int64(a.Normal), w.s.flagArg(a.NoOverdraft), metadata, w.s.timeArg(a.CreatedAt))
+		a.ID, a.Currency, int64(a.Normal), w.s.flagArg(a.NoOverdraft), metadata, w.s.db.Dialect().TimeArg(a.CreatedAt))
 	if err != nil {
 		return Account{}, errs.Wrap(err, "book: open account "+a.ID)
 	}
-	got, err := scanAccount(w.tx.QueryRowContext(w.ctx, w.s.rebind(`SELECT `+accountColumns+` FROM `+w.s.accounts+` WHERE id = ?`), a.ID))
+	got, err := scanAccount(w.tx.QueryRowContext(w.ctx, w.s.db.Dialect().Rebind(`SELECT `+accountColumns+` FROM `+w.s.accounts+` WHERE id = ?`), a.ID))
 	return got, wrapRead(err, "account", a.ID)
 }
 
@@ -343,7 +312,7 @@ func (w *sqlWriter) selectTransfer(id string, lock bool) (Transfer, bool, error)
 	if lock && w.s.postgres {
 		query += " FOR UPDATE"
 	}
-	t, err := scanTransfer(w.tx.QueryRowContext(w.ctx, w.s.rebind(query), id))
+	t, err := scanTransfer(w.tx.QueryRowContext(w.ctx, w.s.db.Dialect().Rebind(query), id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Transfer{}, false, nil
 	}
@@ -358,13 +327,13 @@ func (w *sqlWriter) insertTransfer(t Transfer) (Transfer, error) {
 	if err != nil {
 		return Transfer{}, err
 	}
-	err = w.tx.QueryRowContext(w.ctx, w.s.rebind(`INSERT INTO `+w.s.transfers+
+	err = w.tx.QueryRowContext(w.ctx, w.s.db.Dialect().Rebind(`INSERT INTO `+w.s.transfers+
 		` (id, debit_account, credit_account, amount, currency, hold, timeout_ns, state, hold_id, code, metadata, expires_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq`),
 		t.ID, t.Debit, t.Credit, t.Amount, t.Currency, w.s.flagArg(t.Hold), int64(t.Timeout), string(t.State), t.HoldID,
-		t.Code, metadata, w.s.timeArg(t.ExpiresAt), w.s.timeArg(t.CreatedAt)).Scan(&t.Seq)
+		t.Code, metadata, w.s.db.Dialect().TimeArg(t.ExpiresAt), w.s.db.Dialect().TimeArg(t.CreatedAt)).Scan(&t.Seq)
 	if err != nil {
-		if w.s.uniqueViolation(err) {
+		if w.s.db.Dialect().Classify(err) == cask.Conflict {
 			return Transfer{}, fail(ErrConflict, "transfer %s is recorded", t.ID)
 		}
 		return Transfer{}, errs.Wrap(err, "book: record transfer "+t.ID)
@@ -372,46 +341,23 @@ func (w *sqlWriter) insertTransfer(t Transfer) (Transfer, error) {
 	return t, nil
 }
 
-// uniqueViolation reports a duplicate transfer ID that a concurrent
-// transaction committed first. The writer runs statements on the *sql.Tx
-// itself, so driver errors do not pass through cask, which would classify
-// them as cask.ErrConflict and does not export its classification; this
-// repeats it.
-func (s *sqlStore) uniqueViolation(err error) bool {
-	type sqlState interface {
-		error
-		SQLState() string
-	}
-	if e, ok := errors.AsType[sqlState](err); ok {
-		return e.SQLState() == "23505"
-	}
-	type sqliteCode interface {
-		error
-		Code() int
-	}
-	if e, ok := errors.AsType[sqliteCode](err); ok {
-		return e.Code() == 2067 || e.Code() == 1555 // SQLITE_CONSTRAINT_UNIQUE, _PRIMARYKEY
-	}
-	return false
-}
-
 func (w *sqlWriter) closeHold(t Transfer) error {
-	_, err := w.tx.ExecContext(w.ctx, w.s.rebind(`UPDATE `+w.s.transfers+` SET state = ?, captured_amount = ?, closed_at = ? WHERE id = ?`),
-		string(t.State), t.CapturedAmount, w.s.timeArg(t.ClosedAt), t.ID)
+	_, err := w.tx.ExecContext(w.ctx, w.s.db.Dialect().Rebind(`UPDATE `+w.s.transfers+` SET state = ?, captured_amount = ?, closed_at = ? WHERE id = ?`),
+		string(t.State), t.CapturedAmount, w.s.db.Dialect().TimeArg(t.ClosedAt), t.ID)
 	return errs.Wrap(err, "book: close hold "+t.ID)
 }
 
 func (w *sqlWriter) saveTotals(a Account) error {
-	_, err := w.tx.ExecContext(w.ctx, w.s.rebind(`UPDATE `+w.s.accounts+
+	_, err := w.tx.ExecContext(w.ctx, w.s.db.Dialect().Rebind(`UPDATE `+w.s.accounts+
 		` SET debits_posted = ?, credits_posted = ?, debits_pending = ?, credits_pending = ? WHERE id = ?`),
 		a.DebitsPosted, a.CreditsPosted, a.DebitsPending, a.CreditsPending, a.ID)
 	return errs.Wrap(err, "book: update account "+a.ID)
 }
 
 func (w *sqlWriter) insertEntry(e Entry) error {
-	_, err := w.tx.ExecContext(w.ctx, w.s.rebind(`INSERT INTO `+w.s.entriesTable+
+	_, err := w.tx.ExecContext(w.ctx, w.s.db.Dialect().Rebind(`INSERT INTO `+w.s.entriesTable+
 		` (account, transfer, side, amount, balance, code, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`),
-		e.Account, e.Transfer, int64(e.Side), e.Amount, e.Balance, e.Code, w.s.timeArg(e.CreatedAt))
+		e.Account, e.Transfer, int64(e.Side), e.Amount, e.Balance, e.Code, w.s.db.Dialect().TimeArg(e.CreatedAt))
 	return errs.Wrap(err, "book: record entry of "+e.Transfer)
 }
 
@@ -421,7 +367,7 @@ func scanAccount(row rowScanner) (Account, error) {
 	var a Account
 	var metadata []byte
 	err := row.Scan(&a.ID, &a.Currency, &a.Normal, &a.NoOverdraft, &metadata,
-		&a.DebitsPosted, &a.CreditsPosted, &a.DebitsPending, &a.CreditsPending, dbTime{&a.CreatedAt})
+		&a.DebitsPosted, &a.CreditsPosted, &a.DebitsPending, &a.CreditsPending, cask.ScanTime(&a.CreatedAt))
 	if err == nil {
 		a.Metadata, err = decodeMetadata(metadata)
 	}
@@ -434,7 +380,7 @@ func scanTransfer(row rowScanner) (Transfer, error) {
 	var state string
 	var timeout int64
 	err := row.Scan(&t.Seq, &t.ID, &t.Debit, &t.Credit, &t.Amount, &t.Currency, &t.Hold, &timeout, &state, &t.HoldID,
-		&t.CapturedAmount, &t.Code, &metadata, dbTime{&t.ExpiresAt}, dbTime{&t.CreatedAt}, dbTime{&t.ClosedAt})
+		&t.CapturedAmount, &t.Code, &metadata, cask.ScanTime(&t.ExpiresAt), cask.ScanTime(&t.CreatedAt), cask.ScanTime(&t.ClosedAt))
 	t.State, t.Timeout = State(state), time.Duration(timeout)
 	if err == nil {
 		t.Metadata, err = decodeMetadata(metadata)
@@ -451,21 +397,4 @@ func decodeMetadata(b []byte) (map[string]string, error) {
 		return nil, fmt.Errorf("metadata: %w", err)
 	}
 	return cloneMetadata(m), nil
-}
-
-// dbTime scans a TIMESTAMPTZ or a SQLite integer of microseconds, in UTC.
-type dbTime struct{ t *time.Time }
-
-func (d dbTime) Scan(src any) error {
-	switch v := src.(type) {
-	case nil:
-		*d.t = time.Time{}
-	case time.Time:
-		*d.t = v.UTC()
-	case int64:
-		*d.t = time.UnixMicro(v).UTC()
-	default:
-		return fmt.Errorf("book: cannot scan %T into a time", src)
-	}
-	return nil
 }

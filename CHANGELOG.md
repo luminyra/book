@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The SQL store uses cask v0.6.0's dialect helpers (`Dialect.Rebind`, `Dialect.TimeArg`, `ScanTime`, `Dialect.Is`, and `Dialect.Classify` for duplicate transfer IDs) instead of its own copies. Timestamps are passed to PostgreSQL in UTC; stored values are unchanged.
+
 ## [0.1.1] - 2026-12-18
 
 Released as `v0.1.1`.

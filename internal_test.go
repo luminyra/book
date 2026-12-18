@@ -16,55 +16,19 @@ func TestSide(t *testing.T) {
 	}
 }
 
-func TestPostgresArguments(t *testing.T) {
-	s := &sqlStore{postgres: true}
-	if got := s.rebind("SELECT ? WHERE a = ? AND b = 'é'"); got != "SELECT $1 WHERE a = $2 AND b = 'é'" {
-		t.Fatal(got)
-	}
-	now := time.Date(2026, 12, 15, 9, 0, 0, 1000, time.UTC)
-	if s.timeArg(now) != now || s.timeArg(time.Time{}) != nil || s.flagArg(true) != true {
-		t.Fatal("postgres arguments")
+func TestFlagArgument(t *testing.T) {
+	if (&sqlStore{postgres: true}).flagArg(true) != true {
+		t.Fatal("postgres flag")
 	}
 	lite := &sqlStore{}
-	if lite.rebind("?") != "?" || lite.timeArg(now) != now.UnixMicro() || lite.flagArg(true) != 1 || lite.flagArg(false) != 0 {
-		t.Fatal("sqlite arguments")
-	}
-}
-
-type pgError struct{ code string }
-
-func (e pgError) Error() string    { return "pg " + e.code }
-func (e pgError) SQLState() string { return e.code }
-
-type liteError struct{ code int }
-
-func (e liteError) Error() string { return "sqlite " + strconv.Itoa(e.code) }
-func (e liteError) Code() int     { return e.code }
-
-func TestUniqueViolation(t *testing.T) {
-	s := &sqlStore{}
-	for err, want := range map[error]bool{
-		pgError{"23505"}: true, pgError{"40001"}: false,
-		liteError{2067}: true, liteError{1555}: true, liteError{5}: false,
-		errors.New("other"): false,
-	} {
-		if s.uniqueViolation(err) != want {
-			t.Errorf("%v: %t", err, !want)
-		}
+	if lite.flagArg(true) != 1 || lite.flagArg(false) != 0 {
+		t.Fatal("sqlite flags")
 	}
 }
 
 func TestScanErrors(t *testing.T) {
 	if _, err := decodeMetadata([]byte("[1]")); err == nil {
 		t.Fatal("bad metadata decoded")
-	}
-	var at time.Time
-	if err := (dbTime{&at}).Scan("2026"); err == nil {
-		t.Fatal("string scanned as time")
-	}
-	local := time.Date(2026, 1, 1, 9, 0, 0, 0, time.FixedZone("CST", 8*3600))
-	if err := (dbTime{&at}).Scan(local); err != nil || at.Location() != time.UTC || !at.Equal(local) {
-		t.Fatalf("%v %v", at, err)
 	}
 }
 
