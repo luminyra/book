@@ -104,6 +104,33 @@ func testTransactions(t *testing.T, d database) {
 	if !errors.Is(err, book.ErrNotFound) {
 		t.Fatalf("refused transfer: %v", err)
 	}
+	// A refused batch records none of its transfers, even when the caller
+	// commits its transaction anyway.
+	if _, err := l.Open(ctx, book.Account{ID: "wallet", Currency: "USD", Normal: book.Credit, NoOverdraft: true}); err != nil {
+		t.Fatal(err)
+	}
+	err = db.Tx(ctx, func(ctx context.Context) error {
+		_, err := l.Post(ctx,
+			book.Transfer{ID: "fund", Debit: "cash", Credit: "wallet", Amount: 50},
+			book.Transfer{ID: "spend", Debit: "wallet", Credit: "revenue", Amount: 80},
+		)
+		if !errors.Is(err, book.ErrInsufficientFunds) {
+			t.Errorf("overdraft batch: %v", err)
+		}
+		return sale("3")(ctx)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Transfer(ctx, "fund"); !errors.Is(err, book.ErrNotFound) {
+		t.Fatalf("transfer of a refused batch: %v", err)
+	}
+	if entries, err := l.Entries(ctx, "wallet", book.Page{}); err != nil || len(entries) != 0 {
+		t.Fatalf("entries of a refused batch: %+v, %v", entries, err)
+	}
+	if a, err := l.Account(ctx, "revenue"); err != nil || a.Balance() != 200 {
+		t.Fatalf("revenue %+v, %v", a, err)
+	}
 }
 
 // testSetup checks New's arguments.

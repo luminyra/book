@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/luminyra/book"
 	"github.com/luminyra/book/booktest"
 	"github.com/luminyra/cask"
+	"github.com/luminyra/resil"
 )
 
 var schemas atomic.Int64
@@ -115,5 +117,61 @@ func TestPostgresStress(t *testing.T) {
 		if e.Balance != balance {
 			t.Fatalf("entry %d: balance %d, running %d", e.Seq, e.Balance, balance)
 		}
+	}
+}
+
+// TestPostgresLockOrder posts holds again while other transactions capture
+// or release them. Post locks the accounts before the hold, and so must
+// Capture and Release, or the database finds deadlocks, which a single
+// attempt does not retry.
+func TestPostgresLockOrder(t *testing.T) {
+	d := postgres()
+	db, err := cask.New(d.open(t), cask.Config{Dialect: d.dialect, Retry: resil.Retry{Attempts: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := book.New(db, book.Config{Prefix: d.prefix(t, db)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if err := l.CreateTables(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"a", "b"} {
+		if _, err := l.Open(ctx, book.Account{ID: id, Currency: "USD", Normal: book.Debit}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const holds = 200
+	var wg sync.WaitGroup
+	for i := range holds {
+		hold := book.Transfer{ID: fmt.Sprintf("hold:%d", i), Debit: "a", Credit: "b", Amount: 10, Hold: true}
+		if _, err := l.Post(ctx, hold); err != nil {
+			t.Fatal(err)
+		}
+		wg.Go(func() {
+			for range 3 {
+				if _, err := l.Post(ctx, hold); err != nil {
+					t.Errorf("post %s again: %v", hold.ID, err)
+				}
+			}
+		})
+		wg.Go(func() {
+			var err error
+			if i%2 == 0 {
+				_, err = l.Capture(ctx, book.Capture{ID: "capture:" + hold.ID, HoldID: hold.ID})
+			} else {
+				_, err = l.Release(ctx, hold.ID)
+			}
+			if err != nil {
+				t.Errorf("close %s: %v", hold.ID, err)
+			}
+		})
+	}
+	wg.Wait()
+	a, err := l.Account(ctx, "a")
+	if err != nil || a.DebitsPending != 0 || a.DebitsPosted != holds/2*10 {
+		t.Fatalf("account a %+v, %v", a, err)
 	}
 }

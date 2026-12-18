@@ -53,8 +53,11 @@ type writer interface {
 	// the account recorded under it.
 	createAccount(a Account) (Account, error)
 	// lockTransfer reads and locks a transfer; found is false when none
-	// has the ID.
+	// has the ID. Lock the accounts of a transfer before the transfer, so
+	// that concurrent transactions never wait for each other in a cycle.
 	lockTransfer(id string) (t Transfer, found bool, err error)
+	// readTransfer reads a transfer like lockTransfer without locking it.
+	readTransfer(id string) (t Transfer, found bool, err error)
 	insertTransfer(t Transfer) (Transfer, error)
 	// closeHold records a hold's new state, captured amount and close time.
 	closeHold(t Transfer) error
@@ -244,6 +247,10 @@ func (l *Ledger) Capture(ctx context.Context, c Capture) (Transfer, error) {
 	}
 	var out Transfer
 	err := l.store.update(ctx, func(w writer) error {
+		accounts, err := lockHoldAccounts(w, c.HoldID)
+		if err != nil {
+			return err
+		}
 		recorded, found, err := w.lockTransfer(c.ID)
 		if err != nil {
 			return err
@@ -264,9 +271,11 @@ func (l *Ledger) Capture(ctx context.Context, c Capture) (Transfer, error) {
 		if amount > hold.Amount {
 			return fail(ErrInvalid, "capture %s of %d from hold %s of %d", c.ID, amount, hold.ID, hold.Amount)
 		}
-		accounts, err := w.lockAccounts([]string{hold.Debit, hold.Credit})
-		if err != nil {
-			return err
+		if accounts == nil {
+			// The hold committed after lockHoldAccounts looked for it.
+			if accounts, err = w.lockAccounts([]string{hold.Debit, hold.Credit}); err != nil {
+				return err
+			}
 		}
 		debit, credit := accounts[hold.Debit], accounts[hold.Credit]
 		debit.DebitsPending -= hold.Amount
@@ -297,6 +306,18 @@ func (l *Ledger) Capture(ctx context.Context, c Capture) (Transfer, error) {
 		return saveTotals(w, accounts, map[string]bool{debit.ID: true, credit.ID: true})
 	})
 	return out, err
+}
+
+// lockHoldAccounts locks the accounts of a pending hold, which Capture and
+// close lock before the hold as Post does, and returns nil when id is not
+// a pending hold. A transfer's accounts never change, and a hold that is
+// no longer pending never is again, so reading the hold unlocked suffices.
+func lockHoldAccounts(w writer, id string) (map[string]Account, error) {
+	hold, found, err := w.readTransfer(id)
+	if err != nil || !found || !hold.Hold || hold.State != Pending {
+		return nil, err
+	}
+	return w.lockAccounts([]string{hold.Debit, hold.Credit})
 }
 
 // pendingHold locks a hold that can still be captured.
@@ -362,6 +383,10 @@ func (l *Ledger) close(ctx context.Context, id string, state State, asOf time.Ti
 	var closed bool
 	err := l.store.update(ctx, func(w writer) error {
 		closed = false
+		accounts, err := lockHoldAccounts(w, id)
+		if err != nil {
+			return err
+		}
 		hold, found, err := w.lockTransfer(id)
 		switch {
 		case err != nil:
@@ -376,9 +401,11 @@ func (l *Ledger) close(ctx context.Context, id string, state State, asOf time.Ti
 			out = hold
 			return nil
 		}
-		accounts, err := w.lockAccounts([]string{hold.Debit, hold.Credit})
-		if err != nil {
-			return err
+		if accounts == nil {
+			// The hold committed after lockHoldAccounts looked for it.
+			if accounts, err = w.lockAccounts([]string{hold.Debit, hold.Credit}); err != nil {
+				return err
+			}
 		}
 		debit, credit := accounts[hold.Debit], accounts[hold.Credit]
 		debit.DebitsPending -= hold.Amount

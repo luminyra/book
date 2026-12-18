@@ -139,9 +139,24 @@ func (s *sqlStore) schema() []string {
 }
 
 // update runs fn in the cask transaction of ctx, or in one of its own.
+// In the transaction of ctx, it runs fn under a savepoint and rolls back
+// to it when fn fails, so that a caller who commits anyway records none of
+// fn's writes, as when fn runs in a transaction of its own.
 func (s *sqlStore) update(ctx context.Context, fn func(w writer) error) error {
 	if tx := s.db.TxOf(ctx); tx != nil {
-		return fn(&sqlWriter{s: s, ctx: ctx, tx: tx})
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT book"); err != nil {
+			return errs.Wrap(err, "book: savepoint")
+		}
+		err := fn(&sqlWriter{s: s, ctx: ctx, tx: tx})
+		if err != nil {
+			if _, rerr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT book"); rerr != nil {
+				return errors.Join(err, errs.Wrap(rerr, "book: roll back to savepoint"))
+			}
+		}
+		if _, rerr := tx.ExecContext(ctx, "RELEASE SAVEPOINT book"); rerr != nil {
+			return errors.Join(err, errs.Wrap(rerr, "book: release savepoint"))
+		}
+		return err
 	}
 	return s.db.Tx(ctx, func(ctx context.Context) error {
 		return fn(&sqlWriter{s: s, ctx: ctx, tx: s.db.TxOf(ctx)})
@@ -316,8 +331,16 @@ func (w *sqlWriter) createAccount(a Account) (Account, error) {
 }
 
 func (w *sqlWriter) lockTransfer(id string) (Transfer, bool, error) {
+	return w.selectTransfer(id, true)
+}
+
+func (w *sqlWriter) readTransfer(id string) (Transfer, bool, error) {
+	return w.selectTransfer(id, false)
+}
+
+func (w *sqlWriter) selectTransfer(id string, lock bool) (Transfer, bool, error) {
 	query := `SELECT ` + transferColumns + ` FROM ` + w.s.transfers + ` WHERE id = ?`
-	if w.s.postgres {
+	if lock && w.s.postgres {
 		query += " FOR UPDATE"
 	}
 	t, err := scanTransfer(w.tx.QueryRowContext(w.ctx, w.s.rebind(query), id))
@@ -341,7 +364,7 @@ func (w *sqlWriter) insertTransfer(t Transfer) (Transfer, error) {
 		t.ID, t.Debit, t.Credit, t.Amount, t.Currency, w.s.flagArg(t.Hold), int64(t.Timeout), string(t.State), t.HoldID,
 		t.Code, metadata, w.s.timeArg(t.ExpiresAt), w.s.timeArg(t.CreatedAt)).Scan(&t.Seq)
 	if err != nil {
-		if errors.Is(err, cask.ErrConflict) || w.s.uniqueViolation(err) {
+		if w.s.uniqueViolation(err) {
 			return Transfer{}, fail(ErrConflict, "transfer %s is recorded", t.ID)
 		}
 		return Transfer{}, errs.Wrap(err, "book: record transfer "+t.ID)
@@ -350,7 +373,10 @@ func (w *sqlWriter) insertTransfer(t Transfer) (Transfer, error) {
 }
 
 // uniqueViolation reports a duplicate transfer ID that a concurrent
-// transaction committed first.
+// transaction committed first. The writer runs statements on the *sql.Tx
+// itself, so driver errors do not pass through cask, which would classify
+// them as cask.ErrConflict and does not export its classification; this
+// repeats it.
 func (s *sqlStore) uniqueViolation(err error) bool {
 	type sqlState interface {
 		error

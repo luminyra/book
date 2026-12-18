@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `Post`, `Capture`, `Release` and `Expire` run under a savepoint in the caller's transaction, so a refused batch records none of its transfers even when the caller commits anyway.
+- `Capture`, `Release` and `Expire` lock a hold's accounts before the hold, as `Post` does, so they no longer deadlock with a concurrent `Post` of the same hold on PostgreSQL.
+- Duplicate transfer IDs are detected only from the driver's error code; the `cask.ErrConflict` check could never match, as the ledger's statements do not pass through cask.
+
 ## [0.1.0] - 2026-12-15
 
 Released as `v0.1.0`.

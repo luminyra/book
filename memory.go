@@ -158,6 +158,8 @@ func (w *memoryWriter) lockTransfer(id string) (Transfer, bool, error) {
 	return copyTransfer(t), ok, nil
 }
 
+func (w *memoryWriter) readTransfer(id string) (Transfer, bool, error) { return w.lockTransfer(id) }
+
 func (w *memoryWriter) insertTransfer(t Transfer) (Transfer, error) {
 	if _, found, _ := w.lockTransfer(t.ID); found {
 		return Transfer{}, fail(ErrConflict, "transfer %s is recorded", t.ID)
