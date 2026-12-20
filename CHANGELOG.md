@@ -6,6 +6,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-20
+
+Released as `v0.2.1`.
+
+### Fixed
+
+- `Post` and `Capture` reject with `ErrInvalid` a code that is not UTF-8 or holds control characters, and metadata keys or values that hold NUL. PostgreSQL refused them with a driver error while the memory ledger accepted them.
+- A hold's `ExpiresAt` is kept to the microsecond, so the value `Post` returns equals the one `Transfer` reads back.
+- `Account.Available` returns `math.MinInt64` instead of a wrapped value when an overdrawn account without `NoOverdraft` has more held than the int64 range allows.
+
+### Changed
+
+- The documentation of `Expire` and of lock ordering describes the savepoints used inside a caller's transaction and the rare deadlock of a capture or release racing the commit of its hold.
+
 ## [0.2.0] - 2026-12-18
 
 Released as `v0.2.0`.

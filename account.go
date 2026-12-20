@@ -2,6 +2,7 @@ package book
 
 import (
 	"maps"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -52,7 +53,7 @@ type Account struct {
 	// balance below zero, as for a customer's prepaid credit.
 	NoOverdraft bool
 	// Metadata are labels of your own, at most 32 of them, keys up to 64
-	// bytes and values up to 512.
+	// bytes and values up to 512, in UTF-8 without NUL.
 	Metadata map[string]string
 
 	// The totals, in the currency's smallest unit. Posted totals change with
@@ -81,8 +82,16 @@ func (a Account) Held() int64 {
 }
 
 // Available returns the balance less what holds reserve. Pending amounts
-// that would add to the balance do not count until they are captured.
-func (a Account) Available() int64 { return a.Balance() - a.Held() }
+// that would add to the balance do not count until they are captured. A
+// result below the int64 range, possible only on an overdrawn account
+// without NoOverdraft, is math.MinInt64 rather than a wrapped value.
+func (a Account) Available() int64 {
+	b, h := a.Balance(), a.Held()
+	if b < math.MinInt64+h {
+		return math.MinInt64
+	}
+	return b - h
+}
 
 // same reports whether b opens the same account as a.
 func (a Account) same(b Account) bool {
@@ -117,12 +126,18 @@ func validID(what, id string) error {
 	return nil
 }
 
+// validText reports whether s is UTF-8 without NUL, which PostgreSQL text
+// and JSONB columns refuse.
+func validText(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+}
+
 func validMetadata(what string, m map[string]string) error {
 	if len(m) > 32 {
 		return fail(ErrInvalid, "%s: %d metadata entries, at most 32", what, len(m))
 	}
 	for k, v := range m {
-		if k == "" || len(k) > 64 || len(v) > 512 || !utf8.ValidString(k) || !utf8.ValidString(v) {
+		if k == "" || len(k) > 64 || len(v) > 512 || !validText(k) || !validText(v) {
 			return fail(ErrInvalid, "%s: metadata %q", what, k)
 		}
 	}

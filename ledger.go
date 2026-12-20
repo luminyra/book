@@ -200,7 +200,7 @@ func (l *Ledger) apply(w writer, accounts map[string]Account, t Transfer) (Trans
 	if t.Hold {
 		t.State = Pending
 		if t.Timeout > 0 {
-			t.ExpiresAt = now.Add(t.Timeout)
+			t.ExpiresAt = now.Add(t.Timeout).Truncate(time.Microsecond)
 		}
 		debit.DebitsPending, err = add(debit.DebitsPending, t.Amount, debit.ID)
 		if err == nil {
@@ -272,7 +272,12 @@ func (l *Ledger) Capture(ctx context.Context, c Capture) (Transfer, error) {
 			return fail(ErrInvalid, "capture %s of %d from hold %s of %d", c.ID, amount, hold.ID, hold.Amount)
 		}
 		if accounts == nil {
-			// The hold committed after lockHoldAccounts looked for it.
+			// The hold committed after lockHoldAccounts looked for it. This
+			// locks the accounts after the transfer, against the usual
+			// order, so a concurrent transaction can deadlock with it. The
+			// database aborts one of them: a transaction of the ledger's own
+			// retries, but in the caller's transaction the error reaches
+			// the caller, who retries the transaction.
 			if accounts, err = w.lockAccounts([]string{hold.Debit, hold.Credit}); err != nil {
 				return err
 			}
@@ -350,7 +355,8 @@ func (l *Ledger) Release(ctx context.Context, holdID string) (Transfer, error) {
 }
 
 // Expire releases holds whose timeout has passed, at most limit of them,
-// each in a transaction of its own, and returns how many it released. Run
+// each in a transaction of its own, or in a savepoint of its own when ctx
+// carries a cask transaction, and returns how many it released. Run
 // it periodically: until it runs, an expired hold can no longer be
 // captured, but still counts against the available balance. A limit of
 // zero means 1000.
@@ -402,7 +408,12 @@ func (l *Ledger) close(ctx context.Context, id string, state State, asOf time.Ti
 			return nil
 		}
 		if accounts == nil {
-			// The hold committed after lockHoldAccounts looked for it.
+			// The hold committed after lockHoldAccounts looked for it. This
+			// locks the accounts after the transfer, against the usual
+			// order, so a concurrent transaction can deadlock with it. The
+			// database aborts one of them: a transaction of the ledger's own
+			// retries, but in the caller's transaction the error reaches
+			// the caller, who retries the transaction.
 			if accounts, err = w.lockAccounts([]string{hold.Debit, hold.Credit}); err != nil {
 				return err
 			}

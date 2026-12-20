@@ -289,6 +289,12 @@ func testRefusals(t *testing.T, h Harness) {
 		{book.Transfer{ID: "1", Debit: "cash", Credit: "revenue", Amount: 1, Code: string(make([]byte, 65))}, book.ErrInvalid},
 		{book.Transfer{ID: "1", Debit: "cash", Credit: "revenue", Amount: 1, Seq: 3}, book.ErrInvalid},
 		{book.Transfer{ID: "1", Debit: "cash", Credit: "revenue", Amount: 1, Metadata: map[string]string{"k": string(make([]byte, 513))}}, book.ErrInvalid},
+		// PostgreSQL refuses NUL and invalid UTF-8: every ledger rejects them.
+		{book.Transfer{ID: "1", Debit: "cash", Credit: "revenue", Amount: 1, Code: "a\x00b"}, book.ErrInvalid},
+		{book.Transfer{ID: "1", Debit: "cash", Credit: "revenue", Amount: 1, Code: "\xff"}, book.ErrInvalid},
+		{book.Transfer{ID: "1", Debit: "cash", Credit: "revenue", Amount: 1, Code: "a\nb"}, book.ErrInvalid},
+		{book.Transfer{ID: "1", Debit: "cash", Credit: "revenue", Amount: 1, Metadata: map[string]string{"k": "a\x00b"}}, book.ErrInvalid},
+		{book.Transfer{ID: "1", Debit: "cash", Credit: "revenue", Amount: 1, Metadata: map[string]string{"k\x00": "v"}}, book.ErrInvalid},
 	}
 	for i, c := range cases {
 		_, err := f.l.Post(f.ctx, c.tr)
@@ -338,6 +344,14 @@ func testHold(t *testing.T, h Harness) {
 	is(t, err, book.ErrInsufficientFunds)
 	_, err = f.l.Post(f.ctx, book.Transfer{ID: "hold:big", Debit: "credit:alice", Credit: "revenue", Amount: 601, Hold: true})
 	is(t, err, book.ErrInsufficientFunds)
+	// Expiry times are kept to the microsecond, as the hold reads back.
+	fine := f.post(book.Transfer{ID: "hold:fine", Debit: "credit:alice", Credit: "revenue", Amount: 1, Hold: true, Timeout: time.Minute + 1500*time.Nanosecond})[0]
+	if read, err := f.l.Transfer(f.ctx, "hold:fine"); err != nil || !read.ExpiresAt.Equal(fine.ExpiresAt) || fine.ExpiresAt.Nanosecond()%1000 != 0 {
+		t.Fatalf("hold expires at %v, reads back %v, %v", fine.ExpiresAt, read.ExpiresAt, err)
+	}
+	if _, err := f.l.Release(f.ctx, "hold:fine"); err != nil {
+		t.Fatal(err)
+	}
 	// A replayed hold returns the recorded one.
 	again := f.post(book.Transfer{ID: "hold:1", Debit: "credit:alice", Credit: "revenue", Amount: 400, Hold: true, Timeout: time.Hour, Code: "call"})[0]
 	if again.Seq != hold.Seq {

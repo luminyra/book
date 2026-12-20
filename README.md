@@ -78,7 +78,7 @@ usage   -175 -> 825
 | Liabilities, such as a customer's prepaid credit | `Credit` | credits |
 | Income, such as sales | `Credit` | credits |
 
-An account keeps four totals: posted and pending debits and credits. `Balance` is the posted balance on the normal side. `Held` is what pending holds take from it, and `Available` is `Balance - Held`. Pending amounts that would add to the balance count only once they are captured.
+An account keeps four totals: posted and pending debits and credits. `Balance` is the posted balance on the normal side. `Held` is what pending holds take from it, and `Available` is `Balance - Held`, or `math.MinInt64` on an overdrawn account where that would leave the int64 range. Pending amounts that would add to the balance count only once they are captured.
 
 Currencies are ISO 4217 codes, such as `USD`, or units of your own, such as `CREDITS`, of up to 16 upper-case letters, digits and underscores. A transfer between accounts of two currencies fails with `ErrCurrency`; exchange through a pair of transfers and an account per currency.
 
@@ -143,7 +143,7 @@ err := db.Tx(ctx, func(ctx context.Context) error {
 
 ## How it works
 
-A transfer locks the rows of its accounts, in the order of their IDs, then checks its ID, the currencies and the overdraft rule, writes the transfer and its two entries, and updates the totals. Transfers of one account queue up behind its row lock, so the check of the available balance and the update that follows cannot interleave with another, and since every transaction locks accounts in the same order, they never deadlock. Transfers of different accounts run side by side.
+A transfer locks the rows of its accounts, in the order of their IDs, then checks its ID, the currencies and the overdraft rule, writes the transfer and its two entries, and updates the totals. Transfers of one account queue up behind its row lock, so the check of the available balance and the update that follows cannot interleave with another, and since every transaction locks accounts in the same order, they do not deadlock. The one exception is a capture or release that races the commit of its own hold: it then locks the accounts after the hold, and the database may abort it or the transaction it collides with. A transaction of the ledger's own is retried; in your transaction the error reaches you, so retry the transaction. Transfers of different accounts run side by side.
 
 On SQLite, writers are serialized by the database; open it with one connection. PostgreSQL is the database for a service.
 

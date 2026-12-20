@@ -3,7 +3,10 @@ package book
 import (
 	"cmp"
 	"maps"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // State is where a transfer stands.
@@ -54,10 +57,10 @@ type Transfer struct {
 	// released.
 	Timeout time.Duration
 	// Code classifies the transfer for your reports, such as "topup" or
-	// "refund", in up to 64 bytes.
+	// "refund", in up to 64 bytes of UTF-8 without control characters.
 	Code string
 	// Metadata are labels of your own, at most 32 of them, keys up to 64
-	// bytes and values up to 512.
+	// bytes and values up to 512, in UTF-8 without NUL.
 	Metadata map[string]string
 
 	// Set by the ledger.
@@ -106,6 +109,8 @@ func (t Transfer) validate() error {
 		return fail(ErrInvalid, "transfer %s: timeout %s", t.ID, t.Timeout)
 	case len(t.Code) > 64:
 		return fail(ErrInvalid, "transfer %s: code longer than 64 bytes", t.ID)
+	case !validCode(t.Code):
+		return fail(ErrInvalid, "transfer %s: code %q", t.ID, t.Code)
 	case t.Seq != 0 || t.State != "" || t.HoldID != "" || t.CapturedAmount != 0 ||
 		!t.ExpiresAt.IsZero() || !t.CreatedAt.IsZero() || !t.ClosedAt.IsZero():
 		return fail(ErrInvalid, "transfer %s: fields set by the ledger are set", t.ID)
@@ -143,6 +148,8 @@ func (c Capture) validate() error {
 		return fail(ErrInvalid, "capture %s: amount %d is negative", c.ID, c.Amount)
 	case len(c.Code) > 64:
 		return fail(ErrInvalid, "capture %s: code longer than 64 bytes", c.ID)
+	case !validCode(c.Code):
+		return fail(ErrInvalid, "capture %s: code %q", c.ID, c.Code)
 	}
 	return validMetadata("capture "+c.ID, c.Metadata)
 }
@@ -194,4 +201,9 @@ func (p Page) limit() (int, error) {
 		return 0, fail(ErrInvalid, "page limit %d after %d", p.Limit, p.After)
 	}
 	return cmp.Or(p.Limit, 100), nil
+}
+
+// validCode reports whether code is UTF-8 without control characters.
+func validCode(code string) bool {
+	return utf8.ValidString(code) && !strings.ContainsFunc(code, unicode.IsControl)
 }

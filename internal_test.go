@@ -3,6 +3,7 @@ package book
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"testing"
 	"time"
@@ -41,6 +42,17 @@ func TestMetadataLimits(t *testing.T) {
 		if err := validMetadata("x", m); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("%v", err)
 		}
+	}
+}
+
+func TestAvailableDoesNotWrap(t *testing.T) {
+	a := Account{Normal: Debit, CreditsPosted: math.MaxInt64, CreditsPending: math.MaxInt64}
+	if got := a.Available(); got != math.MinInt64 {
+		t.Fatalf("Available = %d, want MinInt64", got)
+	}
+	a = Account{Normal: Credit, CreditsPosted: 10, DebitsPending: 4}
+	if got := a.Available(); got != 6 {
+		t.Fatalf("Available = %d, want 6", got)
 	}
 }
 
