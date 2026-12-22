@@ -27,12 +27,6 @@ func TestFlagArgument(t *testing.T) {
 	}
 }
 
-func TestScanErrors(t *testing.T) {
-	if _, err := decodeMetadata([]byte("[1]")); err == nil {
-		t.Fatal("bad metadata decoded")
-	}
-}
-
 func TestMetadataLimits(t *testing.T) {
 	big := map[string]string{}
 	for i := range 33 {

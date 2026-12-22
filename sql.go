@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -181,49 +180,58 @@ func (s *sqlStore) metadataArg(m map[string]string) (any, error) {
 }
 
 func (s *sqlStore) account(ctx context.Context, id string) (Account, error) {
-	a, err := scanAccount(s.db.Conn(ctx).QueryRowContext(ctx, s.db.Dialect().Rebind(`SELECT `+accountColumns+` FROM `+s.accounts+` WHERE id = ?`), id))
-	if errors.Is(err, sql.ErrNoRows) {
+	a, err := s.db.Get[accountRow](ctx, `SELECT `+accountColumns+` FROM `+s.accounts+` WHERE id = @id`, cask.Args{"id": id})
+	if errors.Is(err, cask.ErrNotFound) {
 		return Account{}, fail(ErrNotFound, "account %s", id)
 	}
-	return a, wrapRead(err, "account", id)
+	return a.account(), wrapRead(err, "account", id)
 }
 
 func (s *sqlStore) transfer(ctx context.Context, id string) (Transfer, error) {
-	t, err := scanTransfer(s.db.Conn(ctx).QueryRowContext(ctx, s.db.Dialect().Rebind(`SELECT `+transferColumns+` FROM `+s.transfers+` WHERE id = ?`), id))
-	if errors.Is(err, sql.ErrNoRows) {
+	t, found, err := s.selectTransfer(ctx, id, "")
+	if err == nil && !found {
 		return Transfer{}, fail(ErrNotFound, "transfer %s", id)
 	}
-	return t, wrapRead(err, "transfer", id)
+	return t, err
+}
+
+func (s *sqlStore) selectTransfer(ctx context.Context, id, lock string) (Transfer, bool, error) {
+	t, err := s.db.Get[transferRow](ctx, `SELECT `+transferColumns+` FROM `+s.transfers+` WHERE id = @id`+lock, cask.Args{"id": id})
+	if errors.Is(err, cask.ErrNotFound) {
+		return Transfer{}, false, nil
+	}
+	return t.transfer(), err == nil, wrapRead(err, "transfer", id)
+}
+
+// forUpdate locks the rows that a query reads until its transaction ends.
+// SQLite serializes writers itself.
+func (s *sqlStore) forUpdate() string {
+	if s.postgres {
+		return " FOR UPDATE"
+	}
+	return ""
 }
 
 func (s *sqlStore) entries(ctx context.Context, account string, after int64, limit int, newest bool) ([]Entry, error) {
-	query, args := `SELECT `+entryColumns+` FROM `+s.entriesTable+` WHERE account = ?`, []any{account}
+	query := `SELECT ` + entryColumns + ` FROM ` + s.entriesTable + ` WHERE account = @account`
 	order := " ORDER BY seq"
 	if after > 0 {
 		if newest {
-			query += " AND seq < ?"
+			query += " AND seq < @after"
 		} else {
-			query += " AND seq > ?"
+			query += " AND seq > @after"
 		}
-		args = append(args, after)
 	}
 	if newest {
 		order += " DESC"
 	}
-	rows, err := s.db.Conn(ctx).QueryContext(ctx, s.db.Dialect().Rebind(query+order+" LIMIT ?"), append(args, limit)...)
-	if err != nil {
-		return nil, errs.Wrap(err, "book: read entries of "+account)
+	rows, err := s.db.List[entryRow](ctx, query+order+" LIMIT @limit", cask.Args{"account": account, "after": after, "limit": limit})
+	out := make([]Entry, len(rows))
+	for i, r := range rows {
+		out[i] = Entry{Seq: r.Seq, Account: r.Account, Transfer: r.Transfer, Side: r.Side, Amount: r.Amount, Balance: r.Balance,
+			Code: r.Code, CreatedAt: r.CreatedAt.Time}
 	}
-	defer rows.Close()
-	out := []Entry{}
-	for rows.Next() {
-		var e Entry
-		if err := rows.Scan(&e.Seq, &e.Account, &e.Transfer, &e.Side, &e.Amount, &e.Balance, &e.Code, cask.ScanTime(&e.CreatedAt)); err != nil {
-			return nil, errs.Wrap(err, "book: read entries of "+account)
-		}
-		out = append(out, e)
-	}
-	return out, wrapRead(rows.Err(), "entries of", account)
+	return out, wrapRead(err, "entries of", account)
 }
 
 func (s *sqlStore) expired(ctx context.Context, now time.Time, limit int) ([]string, error) {
@@ -249,28 +257,16 @@ type sqlWriter struct {
 
 func (w *sqlWriter) lockAccounts(ids []string) (map[string]Account, error) {
 	ids = slices.Compact(slices.Sorted(slices.Values(ids)))
-	query := `SELECT ` + accountColumns + ` FROM ` + w.s.accounts + ` WHERE id IN (?` + strings.Repeat(", ?", len(ids)-1) + `) ORDER BY id`
-	if w.s.postgres {
-		query += " FOR UPDATE"
-	}
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		args[i] = id
-	}
-	rows, err := w.tx.QueryContext(w.ctx, w.s.db.Dialect().Rebind(query), args...)
+	rows, err := w.s.db.List[accountRow](w.ctx, `SELECT `+accountColumns+` FROM `+w.s.accounts+` WHERE id IN (@ids) ORDER BY id`+w.s.forUpdate(),
+		cask.Args{"ids": ids})
 	if err != nil {
 		return nil, errs.Wrap(err, "book: lock accounts")
 	}
-	defer rows.Close()
-	out := map[string]Account{}
-	for rows.Next() {
-		a, err := scanAccount(rows)
-		if err != nil {
-			return nil, errs.Wrap(err, "book: lock accounts")
-		}
-		out[a.ID] = a
+	out := make(map[string]Account, len(rows))
+	for _, r := range rows {
+		out[r.ID] = r.account()
 	}
-	return out, wrapRead(rows.Err(), "accounts", strings.Join(ids, ", "))
+	return out, nil
 }
 
 func (w *sqlWriter) createAccount(a Account) (Account, error) {
@@ -284,31 +280,15 @@ func (w *sqlWriter) createAccount(a Account) (Account, error) {
 	if err != nil {
 		return Account{}, errs.Wrap(err, "book: open account "+a.ID)
 	}
-	got, err := scanAccount(w.tx.QueryRowContext(w.ctx, w.s.db.Dialect().Rebind(`SELECT `+accountColumns+` FROM `+w.s.accounts+` WHERE id = ?`), a.ID))
-	return got, wrapRead(err, "account", a.ID)
+	return w.s.account(w.ctx, a.ID)
 }
 
 func (w *sqlWriter) lockTransfer(id string) (Transfer, bool, error) {
-	return w.selectTransfer(id, true)
+	return w.s.selectTransfer(w.ctx, id, w.s.forUpdate())
 }
 
 func (w *sqlWriter) readTransfer(id string) (Transfer, bool, error) {
-	return w.selectTransfer(id, false)
-}
-
-func (w *sqlWriter) selectTransfer(id string, lock bool) (Transfer, bool, error) {
-	query := `SELECT ` + transferColumns + ` FROM ` + w.s.transfers + ` WHERE id = ?`
-	if lock && w.s.postgres {
-		query += " FOR UPDATE"
-	}
-	t, err := scanTransfer(w.tx.QueryRowContext(w.ctx, w.s.db.Dialect().Rebind(query), id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return Transfer{}, false, nil
-	}
-	if err != nil {
-		return Transfer{}, false, wrapRead(err, "transfer", id)
-	}
-	return t, true, nil
+	return w.s.selectTransfer(w.ctx, id, "")
 }
 
 func (w *sqlWriter) insertTransfer(t Transfer) (Transfer, error) {
@@ -350,40 +330,49 @@ func (w *sqlWriter) insertEntry(e Entry) error {
 	return errs.Wrap(err, "book: record entry of "+e.Transfer)
 }
 
-type rowScanner interface{ Scan(dest ...any) error }
-
-func scanAccount(row rowScanner) (Account, error) {
-	var a Account
-	var metadata []byte
-	err := row.Scan(&a.ID, &a.Currency, &a.Normal, &a.NoOverdraft, &metadata,
-		&a.DebitsPosted, &a.CreditsPosted, &a.DebitsPending, &a.CreditsPending, cask.ScanTime(&a.CreatedAt))
-	if err == nil {
-		a.Metadata, err = decodeMetadata(metadata)
-	}
-	return a, err
+type accountRow struct {
+	ID, Currency                                               string
+	Normal                                                     Side
+	NoOverdraft                                                bool
+	Metadata                                                   cask.JSON[map[string]string]
+	DebitsPosted, CreditsPosted, DebitsPending, CreditsPending int64
+	CreatedAt                                                  cask.Time
 }
 
-func scanTransfer(row rowScanner) (Transfer, error) {
-	var t Transfer
-	var metadata []byte
-	var state string
-	var timeout int64
-	err := row.Scan(&t.Seq, &t.ID, &t.Debit, &t.Credit, &t.Amount, &t.Currency, &t.Hold, &timeout, &state, &t.HoldID,
-		&t.CapturedAmount, &t.Code, &metadata, cask.ScanTime(&t.ExpiresAt), cask.ScanTime(&t.CreatedAt), cask.ScanTime(&t.ClosedAt))
-	t.State, t.Timeout = State(state), time.Duration(timeout)
-	if err == nil {
-		t.Metadata, err = decodeMetadata(metadata)
-	}
-	return t, err
+func (r accountRow) account() Account {
+	return Account{ID: r.ID, Currency: r.Currency, Normal: r.Normal, NoOverdraft: r.NoOverdraft, Metadata: cloneMetadata(r.Metadata.V),
+		DebitsPosted: r.DebitsPosted, CreditsPosted: r.CreditsPosted, DebitsPending: r.DebitsPending, CreditsPending: r.CreditsPending,
+		CreatedAt: r.CreatedAt.Time}
 }
 
-func decodeMetadata(b []byte) (map[string]string, error) {
-	if len(b) == 0 {
-		return nil, nil
-	}
-	var m map[string]string
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, fmt.Errorf("metadata: %w", err)
-	}
-	return cloneMetadata(m), nil
+type transferRow struct {
+	Seq                            int64
+	ID                             string
+	Debit                          string `db:"debit_account"`
+	Credit                         string `db:"credit_account"`
+	Amount                         int64
+	Currency                       string
+	Hold                           bool
+	Timeout                        time.Duration `db:"timeout_ns"`
+	State                          State
+	HoldID                         string
+	CapturedAmount                 int64
+	Code                           string
+	Metadata                       cask.JSON[map[string]string]
+	ExpiresAt, CreatedAt, ClosedAt cask.Time
+}
+
+func (r transferRow) transfer() Transfer {
+	return Transfer{Seq: r.Seq, ID: r.ID, Debit: r.Debit, Credit: r.Credit, Amount: r.Amount, Currency: r.Currency, Hold: r.Hold,
+		Timeout: r.Timeout, State: r.State, HoldID: r.HoldID, CapturedAmount: r.CapturedAmount, Code: r.Code,
+		Metadata: cloneMetadata(r.Metadata.V), ExpiresAt: r.ExpiresAt.Time, CreatedAt: r.CreatedAt.Time, ClosedAt: r.ClosedAt.Time}
+}
+
+type entryRow struct {
+	Seq               int64
+	Account, Transfer string
+	Side              Side
+	Amount, Balance   int64
+	Code              string
+	CreatedAt         cask.Time
 }

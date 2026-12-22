@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- A SQL ledger reads rows with cask's `Get` and `List`, so cask's hooks, such as the tracing of obs/otelcask, see the statements, and `Account`, `Transfer` and `Entries` outside a transaction follow `cask.DB.OnReplica`.
+- Requires the cask release after v0.7.0, for `cask.Time`.
+
 ## [0.2.1] - 2026-12-20
 
 Released as `v0.2.1`.
