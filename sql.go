@@ -6,9 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"regexp"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/luminyra/cask"
@@ -39,18 +37,13 @@ func New(db *cask.DB, cfg Config) (*Ledger, error) {
 		return nil, fail(ErrInvalid, "unsupported dialect %q", d.Name())
 	}
 	prefix := cmp.Or(cfg.Prefix, "book")
-	if !prefixPattern.MatchString(prefix) {
-		return nil, fail(ErrInvalid, "table prefix %q", prefix)
-	}
-	_, base, ok := strings.Cut(prefix, ".")
-	if !ok {
-		base = prefix
+	_, base, err := cask.SplitName(prefix, 0)
+	if err != nil {
+		return nil, fail(ErrInvalid, "table prefix: %v", err)
 	}
 	s.accounts, s.transfers, s.entriesTable, s.index = prefix+"_accounts", prefix+"_transfers", prefix+"_entries", base
 	return newLedger(s, cfg), nil
 }
-
-var prefixPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$`)
 
 // CreateTables creates the tables and indexes of a SQL ledger that do not
 // exist. A memory ledger needs none.
@@ -60,7 +53,7 @@ func (l *Ledger) CreateTables(ctx context.Context) error {
 		return nil
 	}
 	for _, stmt := range s.schema() {
-		if _, err := s.db.Conn(ctx).ExecContext(ctx, stmt); err != nil {
+		if _, err := s.db.Exec(ctx, stmt); err != nil {
 			return errs.Wrap(err, "book: create tables")
 		}
 	}
