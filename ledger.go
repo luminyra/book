@@ -271,16 +271,8 @@ func (l *Ledger) Capture(ctx context.Context, c Capture) (Transfer, error) {
 		if amount > hold.Amount {
 			return fail(ErrInvalid, "capture %s of %d from hold %s of %d", c.ID, amount, hold.ID, hold.Amount)
 		}
-		if accounts == nil {
-			// The hold committed after lockHoldAccounts looked for it. This
-			// locks the accounts after the transfer, against the usual
-			// order, so a concurrent transaction can deadlock with it. The
-			// database aborts one of them: a transaction of the ledger's own
-			// retries, but in the caller's transaction the error reaches
-			// the caller, who retries the transaction.
-			if accounts, err = w.lockAccounts([]string{hold.Debit, hold.Credit}); err != nil {
-				return err
-			}
+		if accounts, err = ensureHoldAccounts(w, accounts, hold); err != nil {
+			return err
 		}
 		debit, credit := accounts[hold.Debit], accounts[hold.Credit]
 		debit.DebitsPending -= hold.Amount
@@ -321,6 +313,19 @@ func lockHoldAccounts(w writer, id string) (map[string]Account, error) {
 	hold, found, err := w.readTransfer(id)
 	if err != nil || !found || !hold.Hold || hold.State != Pending {
 		return nil, err
+	}
+	return w.lockAccounts([]string{hold.Debit, hold.Credit})
+}
+
+// ensureHoldAccounts returns accounts, or locks those of hold when
+// lockHoldAccounts found none because the hold committed after it looked.
+// This locks the accounts after the transfer, against the usual order, so a
+// concurrent transaction can deadlock with it. The database aborts one of
+// them: a transaction of the ledger's own retries, but in the caller's
+// transaction the error reaches the caller, who retries the transaction.
+func ensureHoldAccounts(w writer, accounts map[string]Account, hold Transfer) (map[string]Account, error) {
+	if accounts != nil {
+		return accounts, nil
 	}
 	return w.lockAccounts([]string{hold.Debit, hold.Credit})
 }
@@ -407,16 +412,8 @@ func (l *Ledger) close(ctx context.Context, id string, state State, asOf time.Ti
 			out = hold
 			return nil
 		}
-		if accounts == nil {
-			// The hold committed after lockHoldAccounts looked for it. This
-			// locks the accounts after the transfer, against the usual
-			// order, so a concurrent transaction can deadlock with it. The
-			// database aborts one of them: a transaction of the ledger's own
-			// retries, but in the caller's transaction the error reaches
-			// the caller, who retries the transaction.
-			if accounts, err = w.lockAccounts([]string{hold.Debit, hold.Credit}); err != nil {
-				return err
-			}
+		if accounts, err = ensureHoldAccounts(w, accounts, hold); err != nil {
+			return err
 		}
 		debit, credit := accounts[hold.Debit], accounts[hold.Credit]
 		debit.DebitsPending -= hold.Amount
