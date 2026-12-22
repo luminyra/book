@@ -227,21 +227,10 @@ func (s *sqlStore) entries(ctx context.Context, account string, after int64, lim
 }
 
 func (s *sqlStore) expired(ctx context.Context, now time.Time, limit int) ([]string, error) {
-	rows, err := s.db.Conn(ctx).QueryContext(ctx, s.db.Dialect().Rebind(`SELECT id FROM `+s.transfers+
-		` WHERE state = 'pending' AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at, seq LIMIT ?`), s.db.Dialect().TimeArg(now), limit)
-	if err != nil {
-		return nil, errs.Wrap(err, "book: read expired holds")
-	}
-	defer rows.Close()
-	ids := []string{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, errs.Wrap(err, "book: read expired holds")
-		}
-		ids = append(ids, id)
-	}
-	return ids, wrapRead(rows.Err(), "expired", "holds")
+	ids, err := s.db.List[string](ctx, `SELECT id FROM `+s.transfers+
+		` WHERE state = 'pending' AND expires_at IS NOT NULL AND expires_at <= @now ORDER BY expires_at, seq LIMIT @limit`,
+		cask.Args{"now": s.db.Dialect().TimeArg(now), "limit": limit})
+	return ids, wrapRead(err, "expired", "holds")
 }
 
 func wrapRead(err error, what, id string) error {
