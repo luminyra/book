@@ -7,7 +7,7 @@ replace github.com/luminyra/book => ../
 require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/luminyra/book v0.0.0-00010101000000-000000000000
-	github.com/luminyra/cask v0.6.0
+	github.com/luminyra/cask v0.8.0
 	github.com/luminyra/resil v0.6.1
 	modernc.org/sqlite v1.64.0
 )
