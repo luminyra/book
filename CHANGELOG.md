@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
+Released as `v0.3.1`.
+
+### Dependencies
+
+- [`book`](https://github.com/luminyra/book/compare/v0.3.0...v0.3.1) updates its Go module dependencies, including `cask v0.8.1`.
+
 ## [0.3.0] - 2026-12-23
 
 Released as `v0.3.0`.
